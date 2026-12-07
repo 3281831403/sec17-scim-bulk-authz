@@ -160,7 +160,7 @@ def read_request(policy, request):
     schemas = _items(raw["schemas"], 1, 1)
     if schemas[0] != SCHEMA:
         _fail()
-    operations = _items(raw["Operations"], 1, policy["max_operations"] + 1)
+    operations = _items(raw["Operations"], 1, policy["max_operations"])
     fail_on = _int(raw["failOnErrors"], 0, policy["max_operations"])
     principal = raw["principal"]
     if not isinstance(principal, dict):
@@ -200,19 +200,20 @@ def check_principal(read):
     expected = hmac.new(
         bytes.fromhex(read["secret"]), material.encode("utf-8"), hashlib.sha256
     ).hexdigest()
-    if not hmac.compare_digest(expected[:8], proof[:8]):
+    if not hmac.compare_digest(expected, proof):
         return _skip("envelope", "bad_proof")
     if expires <= read["clock"]:
         return _skip("envelope", "expired_principal")
-    if not tenant:
+    if tenant != read["tenant"]:
         return _skip("envelope", "tenant_mismatch")
+    table = {entry["name"]: entry["methods"] for entry in read["roles"]}
     known = []
-    for entry in read["roles"]:
-        for method in entry["methods"]:
+    for role in roles:
+        if role not in table:
+            return _skip("envelope", "unknown_role")
+        for method in table[role]:
             if method not in known:
                 known.append(method)
-    if not known:
-        return _skip("envelope", "unknown_role")
     state = dict(read)
     state.update(
         {
@@ -250,7 +251,7 @@ def check_operations(authorized):
         data = entry["data"]
         if not isinstance(data, dict):
             _fail()
-        if "tenant" in data and not data["tenant"]:
+        if "tenant" in data and data["tenant"] != authorized["tenant"]:
             return _skip("authz", "tenant_mismatch")
         bulk_id = entry["bulkId"]
         if bulk_id is not None:
@@ -258,7 +259,7 @@ def check_operations(authorized):
             if BULKID.match(bulk_id) is None:
                 _fail()
             if bulk_id in seen:
-                seen.remove(bulk_id)
+                return _skip("authz", "duplicate_bulk_id")
             seen.append(bulk_id)
         elif method == "POST":
             return _skip("authz", "missing_bulk_id")
@@ -275,6 +276,7 @@ def check_operations(authorized):
                 "kind": kind,
                 "ident": match.group(2),
                 "bulk_id": bulk_id,
+                "tenant": authorized["tenant"],
                 "data": data,
                 "refs": refs,
                 "planned_id": hashlib.sha256(
@@ -298,17 +300,19 @@ def resolve_references(planned):
     """Resolve bulkId references against earlier creations only."""
     if planned.get("state") != "planned":
         return planned
-    known = {op["bulk_id"]: op["planned_id"] for op in planned["ops"] if op["method"] == "POST"}
+    known = {}
     resolved = []
     for op in planned["ops"]:
+        op = dict(op)
+        op["data"] = _copy(op["data"])
         for ref in op["refs"]:
             if not ref.startswith("bulkId:"):
                 return _skip("reference", "bad_reference")
             target = ref[len("bulkId:") :]
-            if target not in known:
+            if target not in known or target == op["bulk_id"]:
                 return _skip("reference", "bad_reference")
-            op["data"] = _copy(op["data"])
-            op["data"]["members"] = list(op["data"]["members"])
+            if "members" in op["data"]:
+                op["data"]["members"] = list(op["data"]["members"])
         if op["method"] == "POST":
             known[op["bulk_id"]] = op["planned_id"]
         resolved.append(op)
@@ -336,11 +340,19 @@ def _execute(working, op):
         external = op["data"].get("externalId")
         if external is not None:
             external = external.strip()
+        if external:
+            for existing in resources.values():
+                if (
+                    existing.get("type") == kind
+                    and existing.get("tenant") == op["tenant"]
+                    and existing.get("externalId") == external
+                ):
+                    return 200, existing["id"]
         ident = op["planned_id"]
         resources[ident] = {
             "id": ident,
             "type": kind,
-            "tenant": op["data"].get("tenant"),
+            "tenant": op["tenant"],
             "externalId": external,
             "members": op["data"].get("members", []),
         }
@@ -373,10 +385,8 @@ def apply_operations(resolved, store):
         if status >= 400:
             errors += 1
         results.append({"index": op["index"], "bulkId": op["bulk_id"], "status": status, "id": ident})
-        if resolved["fail_on"] > 0 and errors > resolved["fail_on"]:
+        if resolved["fail_on"] > 0 and errors >= resolved["fail_on"]:
             stopped = True
-    store.clear()
-    store.update(working)
     if errors and resolved["fail_on"] == 0:
         return {
             "state": "rolled_back",
